@@ -111,6 +111,11 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
 
     async def loaded_in_mass(self) -> None:
         """Recover eligible uploads after the analysis database is available."""
+        if not await self.mass.streams.audio_analysis.migrate_provider_headers(
+            self.domain, 1, self._compact_header
+        ):
+            self._upload_blocked = True
+            return
         if self._destination:
             self._start_recovery()
 
@@ -247,6 +252,9 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
         if destination is None or extra.get("upload_destination") != destination:
             return False
         submission_id = extra.get("submission_id")
+        if submission_id is None and isinstance(extra.get("dejavu"), dict):
+            await self._migrate_accepted_analysis(row, extra, destination)
+            return False
         if not isinstance(submission_id, str) or not re.fullmatch(r"[a-f0-9]{64}", submission_id):
             return False
         if await self._submission_status(destination, submission_id) != "deleted":
@@ -269,6 +277,39 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
             session.streamdetails, self.domain, row, analysis, self.analysis_version
         )
 
+    async def _migrate_accepted_analysis(
+        self, row: Mapping[str, Any], extra: dict[str, Any], destination: str
+    ) -> None:
+        """Convert an older document only when its exact submission still exists."""
+        try:
+            async with self._upload_lock:
+                if self.unloading or self._configured_destination() != destination:
+                    return
+                if self._retry_at > time.time():
+                    return
+                await self._check_capabilities(destination)
+                decoded = await self._upload_document(
+                    destination, extra["dejavu"], extra.get("release_hints")
+                )
+                body = await self._run_offloaded(
+                    json.dumps, decoded, sort_keys=True, separators=(",", ":"), allow_nan=False
+                )
+                submission_id = hashlib.sha256(body.encode()).hexdigest()
+            status = await self._submission_status(destination, submission_id)
+            if status in ("queued", "processing", "processed", "pending_metadata"):
+                await self._store_marker(row, extra, (submission_id, status))
+        except (
+            UploadDeferred,
+            InvalidDataError,
+            TimeoutError,
+            aiohttp.ClientError,
+            ValueError,
+            TypeError,
+            UnicodeError,
+            KeyError,
+        ) as err:
+            self.logger.warning("Cannot migrate accepted fingerprint: %s", err)
+
     async def _start_analysis(
         self, session_id: str, streamdetails: StreamDetails, audio_format: AudioFormat
     ) -> bool:
@@ -290,7 +331,18 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
             track = await self.mass.streams.audio_analysis.get_analysis_track(streamdetails)
             if track is not None:
                 metadata.update(self._track_metadata(track))
-                if track.album:
+                track_album = metadata["album"]
+                stream_album = (
+                    streamdetails.stream_metadata.album if streamdetails.stream_metadata else None
+                )
+                used_stream_album = (
+                    (not isinstance(track_album, str) or not track_album.strip())
+                    and isinstance(stream_album, str)
+                    and bool(stream_album.strip())
+                )
+                if used_stream_album:
+                    metadata["album"] = stream_album
+                if track.album and not used_stream_album:
                     if release := track.album.mbid:
                         release_hints["release_mbid"] = release
                     if group := track.album.get_external_id(ExternalID.MB_RELEASEGROUP):
@@ -1111,6 +1163,17 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
                 changed = True
         if not changed:
             return None
+        return json.dumps(header, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    @staticmethod
+    def _compact_header(raw: str | bytes) -> str | None:
+        header = json.loads(raw)
+        if not isinstance(header, dict):
+            raise TypeError("Invalid analysis header")
+        extra = header.get("extra_data")
+        if not isinstance(extra, dict) or not isinstance(extra.get("dejavu"), dict):
+            return None
+        extra["dejavu"] = encode_document(extra["dejavu"])
         return json.dumps(header, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
     async def _post_document(self, destination: str, body: str, submission_id: str) -> str | None:

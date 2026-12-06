@@ -21,13 +21,20 @@ from music_assistant_models.enums import ConfigEntryType, ContentType, ExternalI
 from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.media_items import Album, Artist, AudioFormat, ProviderMapping, Track
 from music_assistant_models.queue_item import QueueItem
-from music_assistant_models.streamdetails import StreamDetails
+from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.controllers.streams.audio_analysis import AudioAnalysisController
 from music_assistant.controllers.streams.audio_analysis_codec import encode
-from music_assistant.controllers.streams.audio_analysis_database import create_analysis_tables
-from music_assistant.controllers.streams.constants import AA_DB_FILENAME, AA_TABLE_ANALYSIS
+from music_assistant.controllers.streams.audio_analysis_database import (
+    AudioAnalysisDatabaseMixin,
+    create_analysis_tables,
+)
+from music_assistant.controllers.streams.constants import (
+    AA_DB_FILENAME,
+    AA_TABLE_ANALYSIS,
+    AA_TABLE_SETTINGS,
+)
 from music_assistant.helpers.app_vars import app_var
 from music_assistant.helpers.database import DatabaseConnection
 from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalysisError
@@ -82,6 +89,7 @@ async def _provider(
     context.__aenter__ = AsyncMock(return_value=response)
     context.__aexit__ = AsyncMock(return_value=False)
     mass.http_session.get.return_value = context
+    mass.streams.audio_analysis.migrate_provider_headers = AsyncMock(return_value=True)
     controller = mass.streams.audio_analysis
     controller.mass = mass
 
@@ -194,6 +202,60 @@ async def test_queue_fallback_does_not_use_a_different_track() -> None:
     provider.mass.player_queues.items.side_effect = [[other], []]
     assert await provider.start_analysis("session", stream, stream.audio_format)
     assert provider._data["session"].metadata == {"duration": 5}
+
+
+@pytest.mark.parametrize(
+    ("track_album", "stream_album", "expected_album"),
+    [
+        (None, "Single", "Single"),
+        (" ", "Compilation", "Compilation"),
+        ("Existing album", "Other album", "Existing album"),
+        (None, None, None),
+        (None, " ", None),
+    ],
+)
+async def test_missing_track_album_uses_stream_metadata(
+    track_album: str | None, stream_album: str | None, expected_album: str | None
+) -> None:
+    """Use a stream album only when the resolved track has no album name."""
+    provider = await _provider(upload=True)
+    assert isinstance(provider.mass, MagicMock)
+    track = _repair_track()
+    track.album = (
+        Album(item_id="album", provider="library", name=track_album, provider_mappings=set())
+        if track_album is not None
+        else None
+    )
+    provider.mass.streams.audio_analysis.get_analysis_track = AsyncMock(return_value=track)
+    availability = AsyncMock(return_value=["unknown"])
+    provider._availability = availability  # type: ignore[method-assign]
+    stream = _stream()
+    if stream_album is not None:
+        stream.stream_metadata = StreamMetadata(title=track.name, album=stream_album)
+
+    assert await provider.start_analysis("session", stream, stream.audio_format)
+    metadata = provider._data["session"].metadata
+    assert metadata["album"] == expected_album
+    assert metadata["title"] == track.name
+    assert metadata["artists"] == ["Artist"]
+    availability.assert_awaited_once_with(provider._configured_destination(), [metadata])
+
+
+async def test_stream_album_does_not_use_unconfirmed_release_hints() -> None:
+    """A stream album is not paired with release IDs from an unnamed track album."""
+    provider = await _provider(upload=True)
+    assert isinstance(provider.mass, MagicMock)
+    track = _repair_track()
+    assert track.album is not None
+    track.album.name = " "
+    track.album.add_external_id(ExternalID.MB_ALBUM, "f2148a15-2589-4aa3-8db5-528950f44d20")
+    provider.mass.streams.audio_analysis.get_analysis_track = AsyncMock(return_value=track)
+    stream = _stream()
+    stream.stream_metadata = StreamMetadata(title=track.name, album="Single")
+
+    assert await provider.start_analysis("session", stream, stream.audio_format)
+    assert provider._data["session"].metadata["album"] == "Single"
+    assert provider._data["session"].release_hints == {}
 
 
 def _repair_track() -> Track:
@@ -451,21 +513,30 @@ async def test_marker_replacement_retains_concurrently_changed_analysis() -> Non
     provider.mass.streams.audio_analysis.replace_analysis_header.assert_not_awaited()
 
 
-async def test_unmarked_document_is_not_checked_on_playback() -> None:
-    """Keep an unmarked document intact without a playback-time status request."""
+async def test_existing_confirmed_document_is_migrated_without_replaying() -> None:
+    """Only an authoritative exact submission status migrates a legacy document."""
     provider = await _provider(upload=True)
     assert isinstance(provider.mass, MagicMock)
     extra = await _envelope(provider)
+    destination = provider._configured_destination()
+    assert destination is not None
     header, _ = encode(AudioAnalysisData(duration=5, extra_data=extra))
     row = {"id": 7, "header": header.encode()}
     provider.mass.streams.audio_analysis.get_audio_analysis_version.return_value = 2
     provider.mass.streams.audio_analysis.get_provider_analysis_row.return_value = row
+    provider._capability_destination = destination
+    body = json.dumps(
+        decode_document(extra["dejavu"]), sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
+    submission_id = hashlib.sha256(body.encode()).hexdigest()
+    _status_response(provider, 200, {"id": submission_id, "state": "pending_metadata"})
     stream = _stream()
 
     assert not await provider.start_analysis("existing", stream, stream.audio_format)
 
-    provider.mass.streams.audio_analysis.replace_analysis_header.assert_not_awaited()
-    provider.mass.http_session.get.assert_not_called()
+    call = provider.mass.streams.audio_analysis.replace_analysis_header.await_args
+    assert call is not None
+    assert json.loads(call.args[3])["extra_data"]["submission_id"] == submission_id
     provider.mass.http_session.post.assert_not_called()
 
 
@@ -1515,3 +1586,61 @@ async def test_consent_revoked_during_capability_check_is_respected() -> None:
     await provider._upload(await _envelope(provider))
     provider.mass.http_session.post.assert_not_called()
     provider.mass.cache.set.assert_not_awaited()
+
+
+async def test_existing_analysis_migration_preserves_header_payload_and_consent(
+    tmp_path: Path,
+) -> None:
+    """Existing headers compact once without rewriting payloads or granting upload consent."""
+    provider = await _provider()
+    assert isinstance(provider.mass, MagicMock)
+    provider.mass.storage_path = str(tmp_path)
+    database = DatabaseConnection(str(tmp_path / AA_DB_FILENAME))
+    await database.setup()
+    try:
+        await create_analysis_tables(database)
+        extra = await _envelope(provider)
+        extra["dejavu"] = decode_document(extra["dejavu"])
+        header, payload = encode(AudioAnalysisData(extra_data=extra, beats=[1.0, 2.0]))
+        values = {
+            "media_type": "track",
+            "item_id": "track",
+            "provider": "test",
+            "aa_provider_domain": "dejavu_analysis",
+            "header": header,
+            "payload": payload,
+            "analysis_version": 2,
+            "timestamp_created": 123,
+        }
+        await database.insert(AA_TABLE_ANALYSIS, values)
+        await database.insert(
+            AA_TABLE_ANALYSIS, {**values, "item_id": "broken", "header": "not JSON"}
+        )
+        controller = AudioAnalysisDatabaseMixin()
+        controller._database = database
+        controller._database_ready = True
+        controller.logger = provider.logger
+        provider.mass.streams.audio_analysis = controller
+        await provider.loaded_in_mass()
+        row = await database.get_row(AA_TABLE_ANALYSIS, {"item_id": "track"})
+        assert row is not None
+        assert row["payload"] == payload
+        assert row["timestamp_created"] == 123
+        assert row["analysis_version"] == 2
+        converted = json.loads(row["header"])
+        assert converted["arrays"] == json.loads(header)["arrays"]
+        assert converted["extra_data"]["upload_destination"] is None
+        assert decode_document(converted["extra_data"]["dejavu"]) == extra["dejavu"]
+        broken = await database.get_row(AA_TABLE_ANALYSIS, {"item_id": "broken"})
+        assert broken is not None
+        assert broken["header"] == "not JSON"
+        marker = await database.get_row(
+            AA_TABLE_SETTINGS, {"key": "dejavu_analysis_header_version"}
+        )
+        assert marker is not None
+        assert marker["value"] == "1"
+        assert len(list(tmp_path.glob("*.bak"))) == 1
+        await provider.loaded_in_mass()
+        assert len(list(tmp_path.glob("*.bak"))) == 1
+    finally:
+        await database.close()

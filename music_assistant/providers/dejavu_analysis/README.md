@@ -51,6 +51,8 @@ The new experimental [fingerprint server](https://github.com/dmoo500/audio-finge
 
 Persisted analysis is the upload recovery source, with destination/payload-scoped acknowledgements and retry timing in MA's cache. After the receiver confirms the exact submission was durably accepted, the controller conditionally replaces the unchanged document with a small destination-bound marker containing the submission ID and acknowledged state. This happens after the first successful upload; no second playback is needed. A pending acknowledgement does not mean the reference is available for recognition. Private results and results without confirmed acceptance remain intact, and changed rows are not overwritten.
 
+Existing experimental documents are migrated gradually when the corresponding track is played: only a status response confirming that exact submission exists permits replacement. A private, unconfirmed, missing or unverifiable submission remains untouched. This compatibility path is temporary because the provider has not been publicly released.
+
 On playback the provider checks an accepted marker against its original server. A confirmed `Submission not found` response permits fresh analysis during that playback; authentication failures, unsupported routes and network errors do not. The track's provider menu also offers **Recreate fingerprint on next playback**, which marks existing accepted mappings for a one-time retry without deleting other providers' analyses. Interrupted playback retains the request. Retrying bypasses the availability skip and stale upload-acceptance cache, and still requires the sharing consent recorded for the new analysis. An unconfirmed or private document cannot be reset by this action. Existing missing submissions with unchanged metadata may be deleted by the server again.
 
 One serialized upload path prevents competing local deliveries. Recovery scans once at startup and is scheduled again only when deliveries are pending. Before checking cached upload acceptance, recovery can fill missing metadata from an unambiguous existing MA-library mapping for the stored source and track ID. Library lookups are batched; no provider request, AcoustID lookup or audio reanalysis is performed. The audio-analysis controller persists the repaired header only if the stored header has not changed concurrently. Acoustic data, actual duration, analysis version, timestamps and the original upload destination remain unchanged. Nonempty metadata is not replaced. Unmatched or still-incomplete results are explicitly reported and remain subject to the receiver's metadata gate. A repaired document has a new submission ID; previously accepted incomplete documents are not deleted from the receiver.
@@ -63,13 +65,17 @@ The ingestion worker, recognition API and microphone test page live in the separ
 
 For shared analysis, metadata is read from the existing library entry or the matching resolved queue item when the track is not in the library. This does not fetch the provider item again. Queue metadata is accepted only for the same stream URI, never from another playing/preloaded track.
 
+When that track has no album name, a nonblank album name already present in the stream metadata is used. Release IDs from an unnamed track album are not attached to this fallback because they may describe a different release.
+
 The shared library's 0.2.2 update reduces temporary FFT/filter allocations without changing the v2 fingerprints or coverage. FFTs run in batches and peak filtering uses overlapping halos, retaining float64 precision and the same neighborhoods. The full spectrogram is never retained; batches are discarded after their peaks have been extracted. Existing analysis and receiver data remain compatible; no version-triggered reanalysis or database migration is required for this optimization.
 
 ## Compact storage upgrade (library 0.3.0)
 
 Update the receiver and its gateway capability route before the producer. The provider checks authenticated `GET /api/v1/dejavu/capabilities` before its first upload to a destination. Unsupported receivers stop uploads explicitly. Legacy stored results use compact delivery too, but retain the original canonical document's submission ID, cached acceptance and destination-bound consent.
 
-The MA analysis version is 2, and acoustic formats remain v1/v2. Receiver database schema is independently versioned at 3; HTTP API major remains 1.
+Existing local fingerprint headers are migrated through the audio-analysis controller. A private SQLite backup is created using its already-open connection, including WAL data. Only this provider's headers change; binary analysis arrays, row IDs, timestamps, analysis versions and recorded upload destinations remain unchanged. Malformed or noncanonical legacy rows are logged and retained. Per-row conversions are idempotent; a failed migration keeps the marker unset for retry on restart and blocks uploads without resetting the database or interrupting playback. Allow disk space for the full audio-analysis backup; backups are not deleted automatically. SQLite may reuse freed pages without making the physical file smaller.
+
+The provider-local `dejavu_analysis_header_version` marker is 1. MA analysis version remains 2, and acoustic formats remain v1/v2: packing changes neither the algorithm nor coverage and triggers no reanalysis or additional audio fetching. Receiver database schema is independently versioned at 3; HTTP API major remains 1.
 
 ## Application credentials
 
