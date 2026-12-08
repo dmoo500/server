@@ -29,10 +29,11 @@ from music_assistant_models.auth import Scope
 from music_assistant_models.background_task import TaskSchedule
 from music_assistant_models.enums import ContentType, MediaType, ProviderType, StreamType
 from music_assistant_models.errors import ProviderUnavailableError
-from music_assistant_models.media_items import PodcastEpisode, Track
+from music_assistant_models.media_items import Album, PodcastEpisode, Track
 
 from music_assistant.constants import (
     CONF_BACKGROUND_SCAN_CONCURRENCY,
+    DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_PROVIDER_MAPPINGS,
     DEFAULT_BACKGROUND_SCAN_CONCURRENCY,
     FILESYSTEM_PROVIDER_DOMAINS,
@@ -1528,6 +1529,19 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                     return item.media_item
             offset += len(items)
         return None
+
+    async def get_unique_analysis_album(self, track: Track) -> Album | None:
+        """Return the sole library album associated with an analyzed library track."""
+        if track.provider != "library":
+            return None
+        rows = await self.mass.music.database.get_rows_from_query(
+            f"SELECT DISTINCT album_id FROM {DB_TABLE_ALBUM_TRACKS} WHERE track_id=:track_id",
+            {"track_id": int(track.item_id)},
+            limit=2,
+        )
+        if len(rows) != 1:
+            return None
+        return await self.mass.music.albums.get_library_item(str(rows[0]["album_id"]))
 
     async def iter_analysis_rows_with_library_tracks(
         self, provider_domain: str

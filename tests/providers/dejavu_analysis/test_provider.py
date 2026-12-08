@@ -19,7 +19,14 @@ from aiohttp import ClientSession, web
 from audio_fingerprint.codec import ENCODING_ID, decode_document
 from music_assistant_models.enums import ConfigEntryType, ContentType, ExternalID, MediaType
 from music_assistant_models.errors import InvalidDataError
-from music_assistant_models.media_items import Album, Artist, AudioFormat, ProviderMapping, Track
+from music_assistant_models.media_items import (
+    Album,
+    Artist,
+    AudioFormat,
+    ItemMapping,
+    ProviderMapping,
+    Track,
+)
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 from music_assistant_models.unique_list import UniqueList
@@ -97,6 +104,7 @@ async def _provider(
         return await AudioAnalysisController.get_analysis_track(controller, stream)
 
     controller.get_analysis_track = AsyncMock(side_effect=resolve)
+    controller.get_unique_analysis_album = AsyncMock(return_value=None)
     return provider
 
 
@@ -202,6 +210,95 @@ async def test_queue_fallback_does_not_use_a_different_track() -> None:
     provider.mass.player_queues.items.side_effect = [[other], []]
     assert await provider.start_analysis("session", stream, stream.audio_format)
     assert provider._data["session"].metadata == {"duration": 5}
+
+
+@pytest.mark.parametrize("album_count", [0, 1, 2])
+async def test_analysis_album_requires_a_single_library_association(album_count: int) -> None:
+    """Ambiguous library album associations cannot supply a release hint."""
+    controller = MagicMock()
+    controller.mass.music.database.get_rows_from_query = AsyncMock(
+        return_value=[{"album_id": item} for item in range(album_count)]
+    )
+    album = Album(item_id="0", provider="library", name="Album", provider_mappings=set())
+    controller.mass.music.albums.get_library_item = AsyncMock(return_value=album)
+    track = _repair_track()
+    track.item_id = "1"
+    result = await AudioAnalysisController.get_unique_analysis_album(controller, track)
+    assert result is album if album_count == 1 else result is None
+
+
+async def test_library_album_hints_use_local_unique_album() -> None:
+    """Read identifiers from the sole matching library album without a provider request."""
+    provider = await _provider(upload=True)
+    assert isinstance(provider.mass, MagicMock)
+    track = _repair_track()
+    track.album = ItemMapping(
+        media_type=MediaType.ALBUM, item_id="7", provider="library", name="Album"
+    )
+    album = Album(item_id="7", provider="library", name="Album", provider_mappings=set())
+    album.add_external_id(ExternalID.MB_ALBUM, "f2148a15-2589-4aa3-8db5-528950f44d20")
+    album.add_external_id(ExternalID.BARCODE, "012345678905")
+    provider.mass.streams.audio_analysis.get_unique_analysis_album = AsyncMock(return_value=album)
+    provider.mass.streams.audio_analysis.get_analysis_track = AsyncMock(return_value=track)
+    stream = _stream()
+    assert await provider.start_analysis("session", stream, stream.audio_format)
+    assert provider._data["session"].release_hints == {
+        "release_mbid": "f2148a15-2589-4aa3-8db5-528950f44d20",
+        "album_barcode": "00012345678905",
+    }
+    provider.mass.music.get_item_by_uri.assert_not_called()
+
+
+async def test_concrete_library_album_is_not_used_when_association_is_ambiguous() -> None:
+    """A fully populated library album must still have a unique track association."""
+    provider = await _provider(upload=True)
+    assert isinstance(provider.mass, MagicMock)
+    track = _repair_track()
+    assert track.album is not None
+    track.album.add_external_id(ExternalID.BARCODE, "012345678905")
+    provider.mass.streams.audio_analysis.get_analysis_track = AsyncMock(return_value=track)
+    stream = _stream()
+    assert await provider.start_analysis("session", stream, stream.audio_format)
+    assert provider._data["session"].release_hints == {}
+    provider.mass.streams.audio_analysis.get_unique_analysis_album.assert_awaited_once_with(track)
+
+
+async def test_conflicting_stream_album_does_not_send_library_hints() -> None:
+    """Do not combine a library album with a different streaming edition."""
+    provider = await _provider(upload=True)
+    assert isinstance(provider.mass, MagicMock)
+    track = _repair_track()
+    assert track.album is not None
+    track.album.add_external_id(ExternalID.BARCODE, "012345678905")
+    track.album.add_external_id(ExternalID.MB_ALBUM, "f2148a15-2589-4aa3-8db5-528950f44d20")
+    provider.mass.streams.audio_analysis.get_analysis_track = AsyncMock(return_value=track)
+    stream = _stream()
+    stream.stream_metadata = StreamMetadata(title=track.name, album="Different album")
+    assert await provider.start_analysis("session", stream, stream.audio_format)
+    assert provider._data["session"].release_hints == {}
+
+
+@pytest.mark.parametrize("version", [None, True, 1, 2])
+async def test_barcode_requires_explicit_receiver_support(version: Any) -> None:
+    """Never send barcode metadata to an older or malformed receiver."""
+    provider = await _provider(upload=True)
+    assert isinstance(provider.mass, MagicMock)
+    extra = await _envelope(provider)
+    capabilities: dict[str, Any] = {"api_version": 1, "fingerprint_encodings": [ENCODING_ID]}
+    if version is not None:
+        capabilities["album_barcode_hints_version"] = version
+    response = provider.mass.http_session.get.return_value.__aenter__.return_value
+    response.content.readexactly.side_effect = asyncio.IncompleteReadError(
+        json.dumps(capabilities).encode(), 4097
+    )
+    destination = provider._configured_destination()
+    assert destination is not None
+    document = await provider._upload_document(
+        destination, extra["dejavu"], {"album_barcode": "012345678905"}
+    )
+    assert document["metadata"].get("album_barcode") == (
+        "00012345678905" if type(version) is int and version == 1 else None
+    )
 
 
 @pytest.mark.parametrize(

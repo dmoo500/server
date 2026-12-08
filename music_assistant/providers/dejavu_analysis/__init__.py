@@ -26,12 +26,13 @@ from audio_fingerprint import (
 from audio_fingerprint.codec import ENCODING_ID, decode_document, encode_document
 from music_assistant_models.config_entries import ConfigActionResult, ConfigEntry
 from music_assistant_models.enums import ConfigEntryType, ExternalID, MediaType
-from music_assistant_models.errors import InvalidDataError
+from music_assistant_models.errors import InvalidDataError, MusicAssistantError
 from music_assistant_models.media_items import Track
 from yarl import URL
 
 from music_assistant.controllers.streams.audio_analysis_codec import decode_extra_data
 from music_assistant.helpers.app_vars import app_var
+from music_assistant.helpers.external_ids import is_valid_barcode, normalize_external_id
 from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalysisError
 from music_assistant.models.audio_analysis_provider import (
     AnalysisSessionData,
@@ -103,6 +104,7 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
         self._capability_destination: str | None = None
         self._availability_supported = False
         self._release_hints_supported = False
+        self._album_barcode_hints_supported = False
         self._retry_sessions: dict[str, Mapping[str, Any]] = {}
         self._expected_rows: dict[str, Mapping[str, Any]] = {}
         self._destination = self._configured_destination()
@@ -342,11 +344,41 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
                 )
                 if used_stream_album:
                     metadata["album"] = stream_album
-                if track.album and not used_stream_album:
-                    if release := track.album.mbid:
+                album = track.album
+                if album and album.provider == "library" and not used_stream_album:
+                    mapped_album = album
+                    try:
+                        album = await self.mass.streams.audio_analysis.get_unique_analysis_album(
+                            track
+                        )
+                    except (MusicAssistantError, ValueError) as err:
+                        self.logger.warning("Cannot resolve fingerprint library album: %s", err)
+                        album = None
+                    if album and (
+                        album.item_id != mapped_album.item_id
+                        or album.name.strip().casefold() != mapped_album.name.strip().casefold()
+                    ):
+                        album = None
+                if (
+                    album
+                    and not used_stream_album
+                    and (
+                        not isinstance(stream_album, str)
+                        or not stream_album.strip()
+                        or stream_album.strip().casefold() == album.name.strip().casefold()
+                    )
+                ):
+                    if release := album.mbid:
                         release_hints["release_mbid"] = release
-                    if group := track.album.get_external_id(ExternalID.MB_RELEASEGROUP):
+                    if group := album.get_external_id(ExternalID.MB_RELEASEGROUP):
                         release_hints["release_group_mbid"] = group
+                    barcodes = {
+                        normalize_external_id(ExternalID.BARCODE, value)
+                        for kind, value in album.external_ids
+                        if kind == ExternalID.BARCODE and is_valid_barcode(value)
+                    }
+                    if len(barcodes) == 1:
+                        release_hints["album_barcode"] = next(iter(barcodes))
             elif streamdetails.stream_metadata is not None:
                 metadata.update(
                     title=streamdetails.stream_metadata.title,
@@ -675,15 +707,18 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
         if not isinstance(hints, dict) or not hints:
             return decoded
         await self._check_capabilities(destination)
-        if not self._release_hints_supported:
-            return decoded
         metadata = dict(decoded["metadata"])
-        for key in ("release_mbid", "release_group_mbid"):
-            if isinstance(value := hints.get(key), str):
-                try:
-                    metadata[key] = str(UUID(value))
-                except ValueError:
-                    self.logger.warning("Ignoring invalid MusicBrainz upload hint %s", key)
+        if self._release_hints_supported:
+            for key in ("release_mbid", "release_group_mbid"):
+                if isinstance(value := hints.get(key), str):
+                    try:
+                        metadata[key] = str(UUID(value))
+                    except ValueError:
+                        self.logger.warning("Ignoring invalid MusicBrainz upload hint %s", key)
+        if self._album_barcode_hints_supported:
+            barcode = hints.get("album_barcode")
+            if isinstance(barcode, str) and is_valid_barcode(barcode):
+                metadata["album_barcode"] = normalize_external_id(ExternalID.BARCODE, barcode)
         decoded["metadata"] = metadata
         return decoded
 
@@ -730,6 +765,10 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
         self._release_hints_supported = (
             type(capabilities.get("release_hints_version")) is int
             and capabilities["release_hints_version"] == 1
+        )
+        self._album_barcode_hints_supported = (
+            type(capabilities.get("album_barcode_hints_version")) is int
+            and capabilities["album_barcode_hints_version"] == 1
         )
 
     async def _submission_status(self, destination: str, submission_id: str) -> str | None:
