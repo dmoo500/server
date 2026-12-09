@@ -179,6 +179,8 @@ async def test_shared_metadata_uses_existing_queue_track_without_provider_fetch(
         album=Album(item_id="album", provider="test", name="Queued album", provider_mappings=set()),
         provider_mappings=set(),
         external_ids={(ExternalID.ISRC, "USAAA2600001")},
+        disc_number=1,
+        track_number=2,
     )
     assert track.album is not None
     track.album.add_external_id(ExternalID.MB_ALBUM, "f2148a15-2589-4aa3-8db5-528950f44d20")
@@ -195,6 +197,8 @@ async def test_shared_metadata_uses_existing_queue_track_without_provider_fetch(
     assert provider._data["session"].release_hints == {
         "release_mbid": "f2148a15-2589-4aa3-8db5-528950f44d20",
         "release_group_mbid": "e80e2732-0343-42af-92c7-da4bdf9c30d6",
+        "disc_number": 1,
+        "track_number": 2,
     }
     provider.mass.music.get_item_by_uri.assert_not_called()
 
@@ -232,6 +236,8 @@ async def test_library_album_hints_use_local_unique_album() -> None:
     provider = await _provider(upload=True)
     assert isinstance(provider.mass, MagicMock)
     track = _repair_track()
+    track.disc_number = 1
+    track.track_number = 4
     track.album = ItemMapping(
         media_type=MediaType.ALBUM, item_id="7", provider="library", name="Album"
     )
@@ -245,6 +251,8 @@ async def test_library_album_hints_use_local_unique_album() -> None:
     assert provider._data["session"].release_hints == {
         "release_mbid": "f2148a15-2589-4aa3-8db5-528950f44d20",
         "album_barcode": "00012345678905",
+        "disc_number": 1,
+        "track_number": 4,
     }
     provider.mass.music.get_item_by_uri.assert_not_called()
 
@@ -254,6 +262,8 @@ async def test_concrete_library_album_is_not_used_when_association_is_ambiguous(
     provider = await _provider(upload=True)
     assert isinstance(provider.mass, MagicMock)
     track = _repair_track()
+    track.disc_number = 1
+    track.track_number = 4
     assert track.album is not None
     track.album.add_external_id(ExternalID.BARCODE, "012345678905")
     provider.mass.streams.audio_analysis.get_analysis_track = AsyncMock(return_value=track)
@@ -299,6 +309,34 @@ async def test_barcode_requires_explicit_receiver_support(version: Any) -> None:
     assert document["metadata"].get("album_barcode") == (
         "00012345678905" if type(version) is int and version == 1 else None
     )
+
+
+@pytest.mark.parametrize("version", [None, True, 1, 2])
+async def test_track_positions_require_explicit_receiver_support(version: Any) -> None:
+    """Only send valid positions to a receiver that advertises support."""
+    provider = await _provider(upload=True)
+    assert isinstance(provider.mass, MagicMock)
+    extra = await _envelope(provider)
+    capabilities: dict[str, Any] = {"api_version": 1, "fingerprint_encodings": [ENCODING_ID]}
+    if version is not None:
+        capabilities["track_position_hints_version"] = version
+    response = provider.mass.http_session.get.return_value.__aenter__.return_value
+    response.content.readexactly.side_effect = asyncio.IncompleteReadError(
+        json.dumps(capabilities).encode(), 4097
+    )
+    destination = provider._configured_destination()
+    assert destination is not None
+    document = await provider._upload_document(
+        destination, extra["dejavu"], {"disc_number": 1, "track_number": 4}
+    )
+    expected = type(version) is int and version == 1
+    assert document["metadata"].get("disc_number") == (1 if expected else None)
+    assert document["metadata"].get("track_number") == (4 if expected else None)
+    invalid = await provider._upload_document(
+        destination, extra["dejavu"], {"disc_number": True, "track_number": 0}
+    )
+    assert "disc_number" not in invalid["metadata"]
+    assert "track_number" not in invalid["metadata"]
 
 
 @pytest.mark.parametrize(

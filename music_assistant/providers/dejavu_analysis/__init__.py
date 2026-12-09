@@ -75,7 +75,7 @@ class FingerprintSession:
     destination: str | None
     metadata: dict[str, Any]
     hashes: list[tuple[str, int]] = field(default_factory=list)
-    release_hints: dict[str, str] = field(default_factory=dict)
+    release_hints: dict[str, str | int] = field(default_factory=dict)
     force_upload: bool = False
 
 
@@ -105,6 +105,7 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
         self._availability_supported = False
         self._release_hints_supported = False
         self._album_barcode_hints_supported = False
+        self._track_position_hints_supported = False
         self._retry_sessions: dict[str, Mapping[str, Any]] = {}
         self._expected_rows: dict[str, Mapping[str, Any]] = {}
         self._destination = self._configured_destination()
@@ -325,7 +326,7 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
             self.logger.debug("Skipping fingerprint analysis without a finite duration")
             return False
         metadata: dict[str, Any] = {"duration": streamdetails.duration}
-        release_hints: dict[str, str] = {}
+        release_hints: dict[str, str | int] = {}
         destination = self._configured_destination()
         if destination:
             # Only existing library/queue metadata is consulted; this never fetches provider
@@ -377,8 +378,17 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
                         for kind, value in album.external_ids
                         if kind == ExternalID.BARCODE and is_valid_barcode(value)
                     }
-                    if len(barcodes) == 1:
-                        release_hints["album_barcode"] = next(iter(barcodes))
+                    release_hints.update(
+                        {
+                            key: value
+                            for key, value, maximum in (
+                                ("disc_number", track.disc_number, 999),
+                                ("track_number", track.track_number, 9999),
+                            )
+                            if 0 < value <= maximum
+                        }
+                        | ({"album_barcode": next(iter(barcodes))} if len(barcodes) == 1 else {})
+                    )
             elif streamdetails.stream_metadata is not None:
                 metadata.update(
                     title=streamdetails.stream_metadata.title,
@@ -719,6 +729,11 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
             barcode = hints.get("album_barcode")
             if isinstance(barcode, str) and is_valid_barcode(barcode):
                 metadata["album_barcode"] = normalize_external_id(ExternalID.BARCODE, barcode)
+        if self._track_position_hints_supported:
+            for key, maximum in (("disc_number", 999), ("track_number", 9999)):
+                value = hints.get(key)
+                if type(value) is int and 0 < value <= maximum:
+                    metadata[key] = value
         decoded["metadata"] = metadata
         return decoded
 
@@ -769,6 +784,10 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
         self._album_barcode_hints_supported = (
             type(capabilities.get("album_barcode_hints_version")) is int
             and capabilities["album_barcode_hints_version"] == 1
+        )
+        self._track_position_hints_supported = (
+            type(capabilities.get("track_position_hints_version")) is int
+            and capabilities["track_position_hints_version"] == 1
         )
 
     async def _submission_status(self, destination: str, submission_id: str) -> str | None:
