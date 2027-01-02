@@ -484,7 +484,9 @@ def _dynamic_controller() -> PlayerQueuesController:
 async def test_a_playlist_that_keeps_its_order_plays_unshuffled_until_a_source_is_added() -> None:
     """The batches of the only source play as given; adding a source mixes the queue again."""
     ctrl = _dynamic_controller()
-    queue = PlayerQueue(queue_id="q1", active=True, display_name="Q1", available=True, items=0)
+    queue = PlayerQueue(
+        queue_id="q1", active=True, display_name="Q1", available=True, items=0, is_dynamic=True
+    )
     queue_data = PlayerQueueData(queue=queue, source_items=[_album("ordered")])
     ctrl._queue_data = {"q1": queue_data}
 
@@ -504,6 +506,90 @@ async def test_a_playlist_that_keeps_its_order_plays_unshuffled_until_a_source_i
     queue_data.source_items.append(added)
     await ctrl._blend_into_tail("q1", [added])
     assert (ordered_shuffle, queue.shuffle_enabled, queue_data.keeps_order) == (False, True, False)
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+async def test_adding_the_ordered_playlist_again_leaves_the_upcoming_groups_alone(
+    restarted: bool,
+) -> None:
+    """Re-adding the only, ordered source does not mix its tracks into the upcoming groups."""
+    ctrl = _dynamic_controller()
+    queue = PlayerQueue(queue_id="q1", active=True, display_name="Q1", available=True, items=0)
+    ordered = _album("ordered")
+    # after a restart only the queue's shuffle state tells that the playlist plays in order
+    queue_data = PlayerQueueData(
+        queue=queue, source_items=[ordered, ordered], keeps_order=not restarted
+    )
+    ctrl._queue_data = {"q1": queue_data}
+    pool = Mock()
+    pool.blend = AsyncMock(return_value=[ResolvedItem(_track("p0"))])
+    ctrl._managed_pool = pool
+
+    await ctrl._blend_into_tail("q1", [ordered])
+
+    pool.blend.assert_not_awaited()
+
+
+async def test_adding_a_source_after_a_restart_shuffles_the_ordered_playlist_queue() -> None:
+    """A restored queue that plays an ordered playlist is mixed again once a source is added."""
+    ctrl = _dynamic_controller()
+    queue = PlayerQueue(
+        queue_id="q1", active=True, display_name="Q1", available=True, items=0, is_dynamic=True
+    )
+    added = _album("added")
+    queue_data = PlayerQueueData(queue=queue, source_items=[_album("ordered"), added])
+    ctrl._queue_data = {"q1": queue_data}
+    pool = Mock()
+    pool.blend = AsyncMock(return_value=[])
+    ctrl._managed_pool = pool
+
+    await ctrl._blend_into_tail("q1", [added])
+
+    assert queue.shuffle_enabled is True
+
+
+async def test_a_refill_that_finishes_after_the_queue_was_replaced_keeps_its_shuffle_off() -> None:
+    """The queue's new media is not shuffled by a refill of the smart mix it replaced."""
+    ctrl = _dynamic_controller()
+    queue = PlayerQueue(queue_id="q1", active=True, display_name="Q1", available=True, items=0)
+    queue_data = PlayerQueueData(queue=queue)
+    ctrl._queue_data = {"q1": queue_data}
+    pool = Mock()
+    pool.fill = AsyncMock(return_value=[])
+    ctrl._managed_pool = pool
+    ctrl.logger = Mock()
+    ctrl.signal_update = Mock()  # type: ignore[method-assign]
+
+    await ctrl._fill_dynamic_tracks("q1")
+
+    assert queue.shuffle_enabled is False
+
+
+async def test_the_shuffle_state_of_a_dynamic_queue_follows_its_sources_on_a_refill() -> None:
+    """A refill shows the queue unshuffled once only the ordered playlist is left, and back again."""
+    ctrl = _dynamic_controller()
+    queue = PlayerQueue(
+        queue_id="q1", active=True, display_name="Q1", available=True, items=0, is_dynamic=True
+    )
+    queue.shuffle_enabled = True
+    queue_data = PlayerQueueData(queue=queue, source_items=[_album("ordered")])
+    ctrl._queue_data = {"q1": queue_data}
+    keeps_order = iter([True, False])
+
+    async def _fill(*_args: object, **_kwargs: object) -> list[ResolvedItem]:
+        queue_data.keeps_order = next(keeps_order)
+        return []
+
+    pool = Mock()
+    pool.fill = AsyncMock(side_effect=_fill)
+    ctrl._managed_pool = pool
+    ctrl.logger = Mock()
+    ctrl.signal_update = Mock()  # type: ignore[method-assign]
+
+    await ctrl._fill_dynamic_tracks("q1")
+    only_ordered_left = queue.shuffle_enabled
+    await ctrl._fill_dynamic_tracks("q1")
+    assert (only_ordered_left, queue.shuffle_enabled) == (False, True)
 
 
 async def test_enter_dynamic_mode_hands_the_replacement_to_the_player() -> None:

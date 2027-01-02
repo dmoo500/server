@@ -100,9 +100,10 @@ async def test_ordered_sources_keep_all_tracks_and_filter_without_shuffling(
     mass.music.playlists.tracks = AsyncMock(return_value=[tracks[1], *tracks[1100:]])
     mass.music.genres.tracks_in_genres = AsyncMock(return_value=set())
     _mock_current_user(monkeypatch, lambda: None)
-    shuffle_sources = MagicMock(side_effect=lambda sources: sources.reverse())
+    shuffle_sources = MagicMock(side_effect=lambda groups, _rules: groups.reverse())
     monkeypatch.setattr(
-        "music_assistant.providers.smart_playlist.evaluator.random.shuffle", shuffle_sources
+        "music_assistant.providers.smart_playlist.source_evaluator._shuffle_groups",
+        shuffle_sources,
     )
     rules = SmartPlaylistRules(
         source_uris=["library://track/0", "service://album/a", "library://playlist/1"],
@@ -112,7 +113,8 @@ async def test_ordered_sources_keep_all_tracks_and_filter_without_shuffling(
         is_dynamic=False,
     )
     result = await plugin._playlist_sample("ordered", rules)
-    expected = [*tracks[1100:], *tracks[1:1100], tracks[0]]
+    # a track in two sources stays in the one listed first
+    expected = [tracks[1], *tracks[1100:], *tracks[2:1100], tracks[0]]
     assert [track.item_id for track in result] == [
         track.item_id for track in expected if track.item_id != "5"
     ]
@@ -123,7 +125,47 @@ async def test_ordered_sources_keep_all_tracks_and_filter_without_shuffling(
         "1", "library", allow_dynamic_tracks=False, limit=0
     )
     preview = await plugin.preview_tracks(rules.to_dict(), limit=2)
-    assert [track["item_id"] for track in preview] == ["1100", "1101"]
+    assert [track["item_id"] for track in preview] == ["1", "1100"]
+
+
+@pytest.mark.asyncio
+async def test_ordered_sources_list_their_groups_in_the_same_order_every_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A static ordered playlist keeps its group order, so playback matches the listing."""
+    mass = MagicMock()
+    manifest = MagicMock()
+    manifest.domain = "smart_playlist"
+    config = MagicMock()
+    config.get_value.return_value = "GLOBAL"
+    plugin = SmartPlaylistProvider(mass, manifest, config, set())
+    albums = {
+        f"library://album/{album}": [_library_track(str(album * 100 + i)) for i in range(3)]
+        for album in range(12)
+    }
+    cast("Any", plugin)._tracks_for_source = AsyncMock(
+        side_effect=lambda uri, **_: list(albums[uri])
+    )
+    dropped: set[str] = set()
+    cast("Any", plugin)._filter_source_tracks = AsyncMock(
+        side_effect=lambda tracks, *_: [track for track in tracks if track.item_id not in dropped]
+    )
+    _mock_current_user(monkeypatch, lambda: None)
+    rules = SmartPlaylistRules(
+        source_uris=list(albums), preserve_source_order=True, is_dynamic=False
+    )
+
+    def _album_order(tracks: list[Track]) -> list[int]:
+        return list(dict.fromkeys(int(track.item_id) // 100 for track in tracks))
+
+    listings = [await plugin._evaluate_sources(rules, None) for _ in range(3)]
+    assert all(listing == listings[0] for listing in listings)
+    # a filtered first track or a group that drops out leaves the other groups in place
+    order = _album_order(listings[0])
+    dropped.update({str(order[3] * 100), *(str(order[7] * 100 + i) for i in range(3))})
+    assert _album_order(await plugin._evaluate_sources(rules, None)) == [
+        album for album in order if album != order[7]
+    ]
 
 
 @pytest.mark.asyncio
@@ -147,6 +189,34 @@ async def test_ordered_dynamic_sample_hands_out_complete_groups_unplayed_first(
     with track_filter(lambda track: not track.item_id.startswith("p")):
         sample = await plugin._ordered_sample(SmartPlaylistRules(), None)
     assert sample == [*fresh, *other]
+
+
+@pytest.mark.asyncio
+async def test_ordered_dynamic_sample_prefers_groups_played_longest_ago_and_queued_last(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With every group recently played, the oldest comes first and a queued group comes last."""
+    mass = MagicMock()
+    manifest = MagicMock()
+    manifest.domain = "smart_playlist"
+    config = MagicMock()
+    config.get_value.return_value = "GLOBAL"
+    plugin = SmartPlaylistProvider(mass, manifest, config, set())
+    queued = [_library_track(f"q{i}") for i in range(5)]
+    newer = [_library_track(f"n{i}") for i in range(5)]
+    older = [_library_track(f"o{i}") for i in range(12)]
+    played_at = {"q": 300, "n": 200, "o": 100}
+    cast("Any", plugin)._evaluate_source_groups = AsyncMock(return_value=[queued, newer, older])
+    monkeypatch.setattr(
+        "music_assistant.providers.smart_playlist.provider.random.shuffle", lambda _groups: None
+    )
+    with track_filter(
+        lambda _track: False,
+        lambda track: track.item_id.startswith("q"),
+        lambda track: played_at[track.item_id[0]],
+    ):
+        sample = await plugin._ordered_sample(SmartPlaylistRules(), None)
+    assert sample == [*older, *newer, *queued]
 
 
 @pytest.mark.asyncio
@@ -263,8 +333,8 @@ async def test_folder_sources_keep_album_order_and_filename_fallback(
     cast("Any", plugin)._filter_source_tracks = AsyncMock(side_effect=lambda tracks, *_: tracks)
     _mock_current_user(monkeypatch, lambda: None)
     monkeypatch.setattr(
-        "music_assistant.providers.smart_playlist.source_evaluator.random.shuffle",
-        lambda x: x.reverse(),
+        "music_assistant.providers.smart_playlist.source_evaluator._shuffle_groups",
+        lambda groups, _rules: groups.reverse(),
     )
     rules = SmartPlaylistRules(
         source_folder_paths=["filesystem_local--abc://Books"], preserve_source_order=True
@@ -942,7 +1012,8 @@ async def test_ordered_sources_skip_a_playlist_that_became_dynamic(
     mass.music.get_item_by_uri = AsyncMock(return_value=track)
     cast("Any", plugin)._filter_source_tracks = AsyncMock(return_value=[track])
     monkeypatch.setattr(
-        "music_assistant.providers.smart_playlist.source_evaluator.random.shuffle", lambda _: None
+        "music_assistant.providers.smart_playlist.source_evaluator._shuffle_groups",
+        lambda _groups, _rules: None,
     )
     rules = SmartPlaylistRules(
         source_uris=["library://playlist/1", "library://track/1"],

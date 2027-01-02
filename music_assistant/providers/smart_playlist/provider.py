@@ -85,6 +85,8 @@ if TYPE_CHECKING:
 
     from music_assistant_models.event import MassEvent
 
+    from music_assistant.helpers.track_filter import TrackFilter
+
 
 CACHE_CATEGORY_DYNAMIC_SAMPLE = 0
 DYNAMIC_SAMPLE_CACHE_EXPIRATION = 24 * 3600  # 24h; stale entries are still served via SWR
@@ -793,7 +795,8 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
         """
         Return complete groups of the selected sources, each in its own track order.
 
-        Groups without recently played or queued tracks come first, in random order.
+        Groups without recently played or queued tracks come first, in random order, then the
+        groups played longest ago; groups still in the queue come last.
 
         :param rules: The rules of the smart playlist, limited to the sources the user may see.
         :param user_provider_filter: The music sources the tracks are limited to.
@@ -801,7 +804,12 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
         groups = await self._evaluate_source_groups(rules, user_provider_filter)
         random.shuffle(groups)
         if active_filter := get_track_filter():
-            groups.sort(key=lambda group: sum(not active_filter.allows(track) for track in group))
+            priorities: dict[int, tuple[bool, int]] = {}
+            for group in groups:
+                priorities[id(group)] = _group_priority(group, active_filter)
+                # a folder can hold thousands of tracks, so the loop yields between groups
+                await asyncio.sleep(0)
+            groups.sort(key=lambda group: priorities[id(group)])
         sample: list[Track] = []
         for group in groups:
             if len(sample) >= DYNAMIC_PLAYLIST_SAMPLE_SIZE:
@@ -1378,3 +1386,21 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
                 # Keep the lock until the atomic writer finishes before allowing rollback.
                 await write_task
                 raise
+
+
+def _group_priority(group: list[Track], active_filter: TrackFilter) -> tuple[bool, int]:
+    """
+    Return the sort key of a group of an ordered smart playlist.
+
+    :param group: The tracks of one source, album or folder.
+    :param active_filter: The filter published by the queue that is being refilled.
+    """
+    last_played = 0
+    fresh = True
+    for track in group:
+        if active_filter.is_queued(track):
+            return (True, 0)
+        if fresh and not active_filter.allows(track):
+            fresh = False
+        last_played = max(last_played, active_filter.played_at(track))
+    return (False, 0 if fresh else last_played or 1)

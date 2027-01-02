@@ -28,6 +28,8 @@ class TrackFilter:
     """A best-effort include-predicate published to dynamic-playlist generators."""
 
     include: Callable[[Track], bool]
+    queued: Callable[[Track], bool] | None = None
+    last_played: Callable[[Track], int | None] | None = None
     called: bool = False
 
     def allows(self, track: Track) -> bool:
@@ -38,6 +40,22 @@ class TrackFilter:
         """
         self.called = True
         return self.include(track)
+
+    def is_queued(self, track: Track) -> bool:
+        """
+        Return True if the consumer still has the track queued to play.
+
+        :param track: The candidate track to test.
+        """
+        return self.queued is not None and self.queued(track)
+
+    def played_at(self, track: Track) -> int:
+        """
+        Return when the consumer's user last played the track, or 0 if never or unknown.
+
+        :param track: The candidate track to look up.
+        """
+        return (self.last_played(track) if self.last_played is not None else None) or 0
 
 
 _CURRENT_TRACK_FILTER: ContextVar[TrackFilter | None] = ContextVar(
@@ -69,13 +87,19 @@ def filter_tracks(tracks: list[Track]) -> list[Track]:
 
 
 @contextmanager
-def track_filter(include: Callable[[Track], bool]) -> Iterator[TrackFilter]:
+def track_filter(
+    include: Callable[[Track], bool],
+    queued: Callable[[Track], bool] | None = None,
+    last_played: Callable[[Track], int | None] | None = None,
+) -> Iterator[TrackFilter]:
     """
     Publish a best-effort include-predicate to dynamic-playlist generators within the block.
 
     :param include: Predicate returning True for tracks that should be kept.
+    :param queued: Predicate returning True for tracks the consumer still has queued.
+    :param last_played: Lookup of when the consumer's user last played a track.
     """
-    active_filter = TrackFilter(include)
+    active_filter = TrackFilter(include, queued, last_played)
     token = _CURRENT_TRACK_FILTER.set(active_filter)
     try:
         yield active_filter

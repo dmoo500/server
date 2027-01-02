@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import random
+import hashlib
 import time
 from contextlib import suppress
 from contextvars import ContextVar
@@ -120,6 +120,25 @@ def _filter_by_last_played(tracks: list[Track], value: int | None, unit: str | N
     return [t for t in tracks if not t.last_played or t.last_played < threshold_timestamp]
 
 
+def _shuffle_groups(groups: list[list[Track]], rules: SmartPlaylistRules) -> None:
+    """
+    Shuffle the source groups in place, in the same order every time for the same sources.
+
+    A group that drops out or is added does not change the order of the others.
+
+    :param groups: The track groups of the selected sources, before they are filtered.
+    :param rules: The rules of the smart playlist.
+    """
+    # the cached listing expires after minutes, and playback from a track chosen in it has to
+    # find the groups in the order they were listed
+    seed = "\n".join([*rules.source_uris, *rules.source_folder_paths])
+    groups.sort(
+        key=lambda group: (
+            hashlib.sha256(f"{seed}\n{group[0].uri}".encode()).digest() if group else b""
+        )
+    )
+
+
 class SourceEvaluator(PluginProvider):
     """Evaluate selected sources and their filters."""
 
@@ -128,7 +147,6 @@ class SourceEvaluator(PluginProvider):
     ) -> list[Track]:
         """Return matching tracks from the selected sources."""
         groups = await self._evaluate_source_groups(rules, user_provider_filter)
-        random.shuffle(groups)
         return [track for group in groups for track in group]
 
     async def _evaluate_source_groups(
@@ -138,7 +156,8 @@ class SourceEvaluator(PluginProvider):
         Return the matching tracks of the selected sources in groups.
 
         With the source order preserved, each source (and each album or folder of the selected
-        folders) is a group in its own track order; otherwise all tracks form a single group.
+        folders) is a group in its own track order, and the groups come in an order that stays the
+        same for the same sources; otherwise all tracks form a single group.
 
         :param rules: The rules of the smart playlist.
         :param user_provider_filter: The music sources the tracks are limited to.
@@ -181,7 +200,10 @@ class SourceEvaluator(PluginProvider):
                 groups.append(folder_tracks)
         if not resolved_sources:
             raise MediaNotFoundError("None of the selected smart playlist sources are available")
-        if not rules.preserve_source_order:
+        if rules.preserve_source_order:
+            # ordered before the filters, which can drop any track of a group
+            _shuffle_groups(groups, rules)
+        else:
             groups = [[track for group in groups for track in group]]
         tracks = await self._deduplicate_tracks([track for group in groups for track in group])
         if not tracks:

@@ -172,8 +172,9 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   turns back on if the new media leaves the queue dynamic. The exception is a queue whose only
   source is a dynamic playlist that keeps its own order (`dynamic_playlist_keeps_order`, such as a
   smart playlist that hands out complete albums): shuffle stays off, and each batch is appended as
-  the playlist gives it, without the recency gate, the mixing or the slot cap. Adding another
-  source ends that and turns shuffle back on.
+  the playlist gives it, without the recency gate, the mixing or the slot cap. Adding the same
+  playlist again leaves its upcoming groups alone. Adding another source ends that and turns
+  shuffle back on, also for a queue restored after a restart.
 - **Shuffle only reorders the items it is meant to.** With the queue's shuffle on, *replace* and
   *replace next* shuffle their items, *play* shuffles only its own items (the upcoming items stay
   behind them in their order) and *add* mixes its items into the upcoming ones behind the
@@ -774,7 +775,8 @@ delete would, so they do not loop along: the current item, what the player holds
 stay. A dynamic queue plays with shuffle on and repeat off, and both are locked while it is
 dynamic; it keeps its own refill behaviour.
 
-Data flow: dynamic `sources` → managed pool (per-source fetch + weighted, recency-gated allocation)
+Data flow: dynamic `sources` → managed pool (per-source fetch + weighted, recency-gated allocation;
+a single playlist that keeps its own order passes its batch through unchanged)
 → appended `QueueItem`s; Autoplay flag → media-type dispatch → `Autoplay` (mode-based selection) or
 the next episode/book → appended `QueueItem`s.
 
@@ -799,7 +801,8 @@ keeps the regular Smart Shuffle order until the next shuffle. The last fixed tra
 starting point.
 
 On a dynamic queue the managed pool picks the refill tracks. Smart Fades ordering then sorts that
-accepted batch from the existing queue tail. Both order one batch at a time and consider every
+accepted batch from the existing queue tail. The batch of a playlist that keeps its own order is
+handed over unchanged, so Smart Fades does not reorder it. Both order one batch at a time and consider every
 track in it.
 
 No analysis is started for this. Unknown data stays neutral. The score uses tempo, graded Camelot

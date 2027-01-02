@@ -771,6 +771,8 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         if self._queue_data.get(queue_id) is not queue_data:
             # the queue was removed or re-registered while tracks were fetched
             return
+        # the sources can have changed since the last fill (one used up, the rules edited)
+        shuffle_changed = self._sync_dynamic_shuffle(queue_id)
         # keep the unplayed tail within the bounded pool size (no current_index => nothing played yet)
         played = 0 if queue.current_index is None else queue.current_index + 1
         unplayed = max(len(queue_data.items) - played, 0)
@@ -780,6 +782,8 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             pool_tracks = pool_tracks[:headroom]
         queue_items = _mixed_in_items(queue_id, pool_tracks, queue_data.userid)
         if not queue_items:
+            if shuffle_changed:
+                self.signal_update(queue_id)
             return
         await self.load(
             queue_id,
@@ -1599,10 +1603,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             pool_tracks = await self._fill_rebuilt_pool(
                 queue_id, queue_data.items[:insert_at] + picks, start_playing
             )
-            if queue_data.keeps_order:
-                # a playlist that orders its own batches is played as it orders them
-                queue.shuffle_enabled = False
-                queue.smart_shuffle_active = self.is_smart_shuffle_active(queue)
+            self._sync_dynamic_shuffle(queue_id)
             if option != QueueOption.REPLACE:
                 # the player may have moved on into the old tail during the fetch: what it holds,
                 # or has asked for and not received audio of yet, stays, so the pool goes in behind
@@ -1709,18 +1710,22 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         :param sources: The source items just added, already stored as the queue's sources.
         """
         queue_data = self._queue_data[queue_id]
+        if len({item.uri for item in queue_data.source_items}) == 1 and (
+            queue_data.keeps_order or not queue_data.queue.shuffle_enabled
+        ):
+            # the ordered playlist was added again: its refills keep handing out whole groups,
+            # so the upcoming ones are not broken up by a blend
+            return
         # player reconciliation is held off during the fetch, so a track change does not start a
         # refill that hands out the same tracks; a step (next, previous) that has not played yet
         # holds it off already, and keeps doing so until its item plays
         step_pending = queue_data.transitioning
         self._set_transitioning(queue_id, True)
         try:
-            queue = queue_data.queue
-            if queue_data.keeps_order and len({item.uri for item in queue_data.source_items}) > 1:
+            if len({item.uri for item in queue_data.source_items}) > 1:
                 # an added source ends the ordered play of a playlist: the sources are mixed now
                 queue_data.keeps_order = False
-                queue.shuffle_enabled = True
-                queue.smart_shuffle_active = self.is_smart_shuffle_active(queue)
+                self._sync_dynamic_shuffle(queue_id)
             tracks = await self._managed_pool.blend(queue_id, sources)
             queue_items = _mixed_in_items(queue_id, tracks, queue_data.userid)
             if not queue_items:
@@ -1743,6 +1748,26 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         # the items were published while the queue was still transitioning, so the player was not
         # told about a new upcoming track
         self.update_next_item_on_player(queue_id)
+
+    def _sync_dynamic_shuffle(self, queue_id: str) -> bool:
+        """
+        Show a dynamic queue as shuffled unless its only source keeps its own track order.
+
+        Return whether the shuffle state changed.
+
+        :param queue_id: The dynamic queue whose shuffle state follows its sources.
+        """
+        queue_data = self._queue_data[queue_id]
+        queue = queue_data.queue
+        if not queue.is_dynamic:
+            # a refill that finishes after the queue was replaced with other media
+            return False
+        shuffle_enabled = not queue_data.keeps_order
+        if queue.shuffle_enabled == shuffle_enabled:
+            return False
+        queue.shuffle_enabled = shuffle_enabled
+        queue.smart_shuffle_active = self.is_smart_shuffle_active(queue)
+        return True
 
     def _first_unheld_index(self, queue_id: str) -> int:
         """Return the first queue index behind everything the player holds or has asked for."""

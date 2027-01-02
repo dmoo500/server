@@ -302,7 +302,7 @@ class ManagedPool:
         # publish a best-effort recency filter so dynamic-playlist generation can pre-skip recently
         # played and queued tracks while over-generating; allocate_refill still applies the
         # authoritative gate
-        with track_filter(include):
+        with track_filter(include, queued.__contains__, snapshot.last_played):
             sources = await self._collect_sources(
                 queue_id, include_dynamic=include_dynamic, uris=uris
             )

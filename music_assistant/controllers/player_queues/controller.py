@@ -672,7 +672,8 @@ class PlayerQueuesController(
         """
         Configure shuffle setting on the queue.
 
-        A queue in dynamic mode is always shuffled and refuses a change.
+        A queue in dynamic mode refuses a change: it is shuffled, unless its only source is a
+        playlist that keeps its own track order.
 
         :param queue_id: queue_id of the queue to configure.
         :param shuffle_enabled: Enable or disable shuffle.
